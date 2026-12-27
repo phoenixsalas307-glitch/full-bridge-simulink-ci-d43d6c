@@ -1,0 +1,92 @@
+name: Test full bridge in Simulink
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  simulate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Prepare application screenshot capture
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends xvfb x11-utils xdotool imagemagick openbox
+          Xvfb :99 -screen 0 1600x1200x24 &
+          echo "DISPLAY=:99" >> "$GITHUB_ENV"
+          for attempt in {1..20}; do
+            if xdpyinfo -display :99 >/dev/null 2>&1; then break; fi
+            sleep 1
+          done
+          xdpyinfo -display :99 >/dev/null
+          DISPLAY=:99 openbox >"$RUNNER_TEMP/openbox.log" 2>&1 &
+          cat >"$RUNNER_TEMP/capture-window.sh" <<'SH'
+          set -euo pipefail
+          title="$1"
+          target="$2"
+          id=
+          for attempt in {1..20}; do
+            id="$(xdotool search --onlyvisible --name "$title" 2>/dev/null | tail -n1 || true)"
+            if [ -n "$id" ]; then break; fi
+            sleep 1
+          done
+          if [ -z "$id" ]; then
+            printf 'Window not found: %s\n' "$title"
+            xwininfo -root -tree | head -n 50 || true
+            exit 1
+          fi
+          xdotool windowactivate "$id" 2>/dev/null || xdotool windowraise "$id"
+          sleep 1
+          import -window "$id" -frame "$target"
+          test -s "$target"
+          SH
+          echo "SIMULINK_CAPTURE_HELPER=$RUNNER_TEMP/capture-window.sh" >> "$GITHUB_ENV"
+
+      - uses: matlab-actions/setup-matlab@v3
+        with:
+          release: R2026b
+          products: Simulink
+
+      - uses: matlab-actions/run-command@v3
+        with:
+          command: >-
+            logText = evalc('run_full_bridge');
+            v = ver('simulink');
+            fid = fopen(fullfile('simulink_results','platform.txt'),'w');
+            assert(fid >= 0, 'Unable to record the simulation platform.');
+            fprintf(fid,'MATLAB R%s / Simulink %s\n',version('-release'),v.Version);
+            fclose(fid);
+
+      - name: Encrypt simulation results
+        env:
+          RESULT_RECIPIENT: ${{ vars.RESULT_RECIPIENT }}
+        run: |
+          set -euo pipefail
+          test -n "$RESULT_RECIPIENT"
+          if ! command -v age >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq age
+          fi
+          files=(
+            circuit_window.png model_window.png nominal_window.png
+            dead_time_window.png high_rds_window.png mosfet_full_bridge_r.slx nominal_samples.csv
+            summary.csv platform.txt
+          )
+          tar -czf - -C simulink_results "${files[@]}" |
+            age -r "$RESULT_RECIPIENT" -o "$RUNNER_TEMP/simulink-results.tgz.age"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: encrypted-simulink-results
+          path: ${{ runner.temp }}/simulink-results.tgz.age
+          if-no-files-found: error
+          retention-days: 1
+
